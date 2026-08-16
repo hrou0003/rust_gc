@@ -4,7 +4,7 @@ use crate::interfaces::{
 use std::ffi::c_void;
 use std::os::raw::c_int;
 use std::ptr;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 pub const MAX_HANDLES: usize = 65535; // Match C++ and C# implementation
 
@@ -13,70 +13,65 @@ pub const MAX_HANDLES: usize = 65535; // Match C++ and C# implementation
 pub struct MyGCHandleStore {
     // The FFI interface must be the first field for pointer casting to work.
     pub ffi: IGCHandleStoreFFI,
-    // Simple array of object pointers, matching C# nint* _store
-    pub(crate) store: *mut *mut Object,
-    handle_count: AtomicIsize,
+    // Fixed array of atomic object-pointer slots. Handles point directly into this allocation.
+    store: *mut AtomicPtr<Object>,
+    handle_count: AtomicUsize,
 }
 
 impl MyGCHandleStore {
     pub(crate) fn new() -> Self {
-        // Allocate a buffer to store handle pointers.
-        let mut store_vec: Vec<*mut Object> = Vec::with_capacity(MAX_HANDLES);
-        let ptr = store_vec.as_mut_ptr();
-        std::mem::forget(store_vec); // Prevent Rust from freeing the memory.
+        let mut slots = (0..MAX_HANDLES)
+            .map(|_| AtomicPtr::new(ptr::null_mut()))
+            .collect::<Vec<_>>();
+        let store = slots.as_mut_ptr();
+        std::mem::forget(slots);
 
         Self {
             ffi: IGCHandleStoreFFI {
                 vtable: &GCHANDLESTORE_VTABLE,
             },
-            store: ptr,
-            handle_count: AtomicIsize::new(0),
+            store,
+            handle_count: AtomicUsize::new(0),
         }
+    }
+
+    fn allocate_handle(&self, object: *mut Object) -> OBJECTHANDLE {
+        let index =
+            match self
+                .handle_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    (count < MAX_HANDLES).then_some(count + 1)
+                }) {
+                Ok(index) => index,
+                Err(_) => return ptr::null_mut(),
+            };
+
+        let slot = unsafe { &*self.store.add(index) };
+        slot.store(object, Ordering::Release);
+        slot as *const AtomicPtr<Object> as OBJECTHANDLE
     }
 
     /// Implements the logic of C++ ZeroGCHandleStore::CreateHandleOfType.
     pub(crate) fn create_handle_of_type_impl(
-        &mut self,
+        &self,
         object: *mut Object,
         _type: HandleType,
     ) -> OBJECTHANDLE {
-        let index = self.handle_count.fetch_add(1, Ordering::SeqCst);
-        if index >= MAX_HANDLES as isize {
-            panic!("Too many handles! Limit is {}.", MAX_HANDLES);
-        }
-
-        unsafe {
-            let handle_slot_ptr = self.store.add(index as usize);
-            // Store the object pointer in our array.
-            *handle_slot_ptr = object;
-            // Return a pointer to the slot, which serves as the handle.
-            handle_slot_ptr as OBJECTHANDLE
-        }
+        self.allocate_handle(object)
     }
 
     /// Implements the logic of C++ ZeroGCHandleStore::CreateDependentHandle.
     pub(crate) fn create_dependent_handle_impl(
-        &mut self,
+        &self,
         primary: *mut Object,
         _secondary: *mut Object,
     ) -> OBJECTHANDLE {
-        let index = self.handle_count.fetch_add(1, Ordering::SeqCst);
-        if index >= MAX_HANDLES as isize {
-            panic!("Too many handles! Limit is {}.", MAX_HANDLES);
-        }
-
-        unsafe {
-            let handle_slot_ptr = self.store.add(index as usize);
-            // Store the primary object pointer in our array.
-            *handle_slot_ptr = primary;
-            // Return a pointer to the slot, which serves as the handle.
-            handle_slot_ptr as OBJECTHANDLE
-        }
+        self.allocate_handle(primary)
     }
 
     /// Matches C++ by always returning a null handle.
     pub(crate) fn create_handle_with_extra_info_impl(
-        &mut self,
+        &self,
         _object: *mut Object,
         _type: HandleType,
         _extra_info: *mut c_void,
@@ -90,15 +85,13 @@ impl MyGCHandleStore {
     }
 
     /// Matches C++ empty Uproot implementation.
-    pub(crate) fn uproot_impl(&mut self) {
-        // Does nothing, just like the C++ version.
-    }
+    pub(crate) fn uproot_impl(&self) {}
 }
 
 // --- IGCHandleStore VTable ---
 
 extern "C" fn store_uproot(this: *mut IGCHandleStoreFFI) {
-    let store = unsafe { &mut *(this as *mut MyGCHandleStore) };
+    let store = unsafe { &*(this as *const MyGCHandleStore) };
     store.uproot_impl();
 }
 
@@ -112,7 +105,7 @@ extern "C" fn store_create_handle(
     object: *mut Object,
     type_: HandleType,
 ) -> OBJECTHANDLE {
-    let store = unsafe { &mut *(this as *mut MyGCHandleStore) };
+    let store = unsafe { &*(this as *const MyGCHandleStore) };
     store.create_handle_of_type_impl(object, type_)
 }
 
@@ -132,7 +125,7 @@ extern "C" fn store_create_handle_with_extra(
     type_: HandleType,
     extra: *mut c_void,
 ) -> OBJECTHANDLE {
-    let store = unsafe { &mut *(this as *mut MyGCHandleStore) };
+    let store = unsafe { &*(this as *const MyGCHandleStore) };
     store.create_handle_with_extra_info_impl(object, type_, extra)
 }
 
@@ -141,7 +134,7 @@ extern "C" fn store_create_dependent_handle(
     primary: *mut Object,
     secondary: *mut Object,
 ) -> OBJECTHANDLE {
-    let store = unsafe { &mut *(this as *mut MyGCHandleStore) };
+    let store = unsafe { &*(this as *const MyGCHandleStore) };
     store.create_dependent_handle_impl(primary, secondary)
 }
 

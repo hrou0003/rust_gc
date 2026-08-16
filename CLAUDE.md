@@ -25,7 +25,7 @@ dotnet run           # Run test app with default GC
 The Rust library must be built as a cdylib and placed where the .NET runtime can find it. Set environment variables to configure GC:
 ```bash
 export DOTNET_gcServer=0  # Disable server GC (required)
-export DOTNET_GCName=/path/to/librust_gc.dylib  # Path to custom GC
+export DOTNET_GCPath=/path/to/librust_gc.dylib  # Path to custom GC
 ```
 
 ## Architecture
@@ -33,21 +33,15 @@ export DOTNET_GCName=/path/to/librust_gc.dylib  # Path to custom GC
 ### Core Components
 
 **FFI Interface Layer (`src/interfaces.rs`):**
-- Defines C-compatible structs and function pointers for .NET GC interface
+- Defines C-compatible structs, enums, bitflags, and function pointers for the .NET GC interface
 - Contains VTable definitions for IGCHeap, IGCHandleManager, and IGCHandleStore
 - Provides type-safe Rust bindings for gcinterface.h equivalents
 
-**Data Types (`src/types.rs`):**
-- Core GC data structures (ObjectHandle, WriteBarrierParameters, gc_alloc_context)
-- Enums for handle types, GC events, and operation modes
-- Bitflag definitions using the `bitflags` crate
-
-**Main Implementation (`src/lib.rs`):**
-- `MyGCHeap`: Primary GC implementation with allocation contexts and write barriers
-- `MyGCHandleManager`: Manages object handles and their lifecycles  
-- `MyGCHandleStore`: Storage backend for handles with atomic operations
-- VTable implementations that bridge Rust methods to C function pointers
-- `GC_Initialize` export function that .NET runtime calls to bootstrap the GC
+**Implementation:**
+- `src/gc_heap.rs`: `MyGCHeap`, allocation contexts, write-barrier setup, and the `IGCHeap` vtable
+- `src/gc_handle_manager.rs`: Process-wide handle manager and the `IGCHandleManager` vtable
+- `src/gc_handle_store.rs`: Fixed-capacity atomic handle slots and the `IGCHandleStore` vtable
+- `src/lib.rs`: Runtime callback vtable plus the exported `GC_Initialize` and `GC_VersionInfo` entry points
 
 ### Key Design Patterns
 
@@ -55,10 +49,10 @@ export DOTNET_GCName=/path/to/librust_gc.dylib  # Path to custom GC
 Each interface (IGCHeap, IGCHandleManager, IGCHandleStore) uses a VTable pattern where Rust structs contain a VTable pointer as their first field, enabling C++ virtual function calls from .NET.
 
 **Handle Management:**
-Objects are tracked through handles stored in a pre-allocated array. Handles contain object pointers, type information, and extra data. Atomic operations ensure thread safety.
+Objects are tracked through a fixed-capacity array of atomic object pointers. Handle metadata, dependent-handle secondary values, destruction, and slot reuse are not yet implemented.
 
 **Memory Allocation:**
-Uses allocation contexts for efficient object allocation. Large allocations get new memory chunks, small allocations use existing context space.
+Thread-owned allocation contexts are refilled atomically from a fixed-size bump-pointer arena. The prototype does not reclaim memory.
 
 **Write Barriers:**
 Implements write barrier stomping to disable/configure generational GC write barriers based on runtime requirements.

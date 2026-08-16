@@ -1,4 +1,18 @@
-/target
+# Rust
+/target/
+
+# .NET
 **/bin/
 **/obj/
-**/.idea
+*.suo
+*.user
+
+# Editors and IDEs
+.idea/
+**/.idea/
+.vs/
+.vscode/
+
+# macOS
+.DS_Store
+**/.DS_Store

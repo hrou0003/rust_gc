@@ -1,0 +1,8 @@
+.git/
+.idea/
+.vs/
+.DS_Store
+**/.DS_Store
+target/
+**/bin/
+**/obj/

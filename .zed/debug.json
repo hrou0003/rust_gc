@@ -1,16 +1,24 @@
 [
   {
-    // The label for the debug configuration and used to identify the debug session inside the debug panel & new session modal
-    "label": "Rust GC Debug",
-    // The debug adapter that Zed should use to debug the program
+    "label": "Test Rust GC (.NET, macOS)",
     "adapter": "CodeLLDB",
-    // Request:
-    //  - launch: Zed will launch the program if specified or shows a debug terminal with the right configuration
-    //  - attach: Zed will attach to a running program to debug it or when the process_id is not specified we will show a process picker (only supported for node currently)
     "request": "launch",
-    // program: The program that you want to debug
-    // This field supports path resolution with ~ or . symbols
-    "program": "$ZED_WORKTREE_ROOT/target/debug/rust_gc"
-   // cwd: defaults to the current working directory of your project ($ZED_WORKTREE_ROOT)
+    "build": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "cargo build && dotnet build rust_gc.sln"
+      ]
+    },
+    "program": "/usr/bin/env",
+    "args": [
+      "dotnet",
+      "$ZED_WORKTREE_ROOT/test/TestApp/bin/Debug/net10.0/TestApp.dll"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "env": {
+      "DOTNET_gcServer": "0",
+      "DOTNET_GCPath": "$ZED_WORKTREE_ROOT/target/debug/librust_gc.dylib"
+    }
   }
 ]

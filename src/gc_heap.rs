@@ -1,16 +1,16 @@
 use crate::gc_handle_manager::MyGCHandleManager;
 use crate::interfaces::{
-    enable_no_gc_region_callback_status, gc_alloc_context, walk_fn, walk_fn2, walk_surv_type,
-    ConfigurationValueFunc, EtwGCSettingsInfo, FinalizerWorkItem, GCEventKeyword, GCEventLevel,
-    HRESULT, IGCHeapFFI, IGCHeapVTable, IGCToCLR, NoGCRegionCallbackFinalizerWorkItem,
-    Object, WriteBarrierOp, WriteBarrierParameters, fq_scan_fn, fq_walk_fn, gen_walk_fn,
-    handle_scan_fn, record_surv_fn, segment_handle, segment_info,
+    enable_no_gc_region_callback_status, fq_scan_fn, fq_walk_fn, gc_alloc_context, gen_walk_fn,
+    handle_scan_fn, record_surv_fn, segment_handle, segment_info, walk_fn, walk_fn2,
+    walk_surv_type, ConfigurationValueFunc, EtwGCSettingsInfo, FinalizerWorkItem, GCEventKeyword,
+    GCEventLevel, IGCHeapFFI, IGCHeapVTable, IGCToCLR, NoGCRegionCallbackFinalizerWorkItem, Object,
+    WriteBarrierOp, WriteBarrierParameters, HRESULT,
 };
 use std::alloc::{alloc, Layout};
 use std::ffi::{c_float, c_uint, c_void};
 use std::os::raw::c_int;
 use std::ptr;
-use std::ptr::null_mut;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 #[repr(C)]
 pub struct MyGCHeap {
@@ -18,23 +18,35 @@ pub struct MyGCHeap {
     pub clr_to_gc: *mut IGCToCLR,
     pub handle_manager: Box<MyGCHandleManager>,
     pub heap_start: *mut u8,
-    pub next_alloc_ptr: *mut u8,
+    next_alloc_ptr: AtomicPtr<u8>,
     pub alloc_limit: *mut u8,
-    frozen_segments: Vec<*mut u8>,
-    // The heap state is managed entirely through the gc_alloc_context,
-    // so no top-level heap pointers are needed here, matching the C++ ZeroGCHeap design.
 }
 
-const ARENA_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
-const ALIGN: usize = 8; // .NET objects are 8-byte aligned on 64-bit targets
-const OBJ_HEADER_BYTES: usize = std::mem::size_of::<usize>();
-const OBJ_ALIGN: usize = 8;
+const HEAP_BYTES: usize = 128 * 1024 * 1024;
+const HEAP_ALIGNMENT: usize = 16;
+const REFILL_CHUNK_BYTES: usize = 256 * 1024;
+const OBJECT_ALIGNMENT: usize = 8;
+const OBJECT_HEADER_BYTES: usize = std::mem::size_of::<usize>();
+
 #[inline]
-fn align_up(ptr: *mut u8, align: usize) -> *mut u8 {
-    debug_assert!(align.is_power_of_two());
-    let addr = ptr as usize;
-    let aligned = (addr + (align - 1)) & !(align - 1);
-    aligned as *mut u8
+fn allocation_size(size: usize) -> Option<usize> {
+    if size == 0 {
+        return None;
+    }
+
+    Some(size.checked_add(OBJECT_ALIGNMENT - 1)? & !(OBJECT_ALIGNMENT - 1))
+}
+
+#[inline]
+fn object_at_or_after(ptr: *mut u8) -> Option<*mut u8> {
+    let aligned = (ptr as usize).checked_add(OBJECT_ALIGNMENT - 1)? & !(OBJECT_ALIGNMENT - 1);
+    Some(ptr.with_addr(aligned))
+}
+
+#[inline]
+fn first_object_in_arena(arena: *mut u8) -> Option<*mut u8> {
+    let candidate = (arena as usize).checked_add(OBJECT_HEADER_BYTES)?;
+    object_at_or_after(arena.with_addr(candidate))
 }
 
 impl MyGCHeap {
@@ -45,42 +57,40 @@ impl MyGCHeap {
             },
             clr_to_gc,
             handle_manager: Box::new(MyGCHandleManager::new()),
-            alloc_limit: 0 as *mut u8,
-            next_alloc_ptr: 0 as *mut u8,
-            heap_start: 0 as *mut u8,
-            frozen_segments: Vec::new()
+            alloc_limit: ptr::null_mut(),
+            next_alloc_ptr: AtomicPtr::new(ptr::null_mut()),
+            heap_start: ptr::null_mut(),
         }
     }
 
     // The actual implementation of Initialize, matching C++ ZeroGCHeap.
-    #[no_mangle]
     pub(crate) fn initialize_impl(&mut self) -> HRESULT {
+        if !self.heap_start.is_null() {
+            return 0;
+        }
+
         log!("Initialize called");
 
-        // 1) Reserve a simple bump-pointer arena for the managed heap.
-        // Pick a size large enough for startup.
-        const HEAP_BYTES: usize = 128 * 1024 * 1024; // 64 MiB
-
-        // Allocate raw memory and leak it (simple bring-up)
-        let layout = std::alloc::Layout::from_size_align(HEAP_BYTES, 16).unwrap();
-        let arena = unsafe { std::alloc::alloc(layout) };
+        // Allocate one process-lifetime arena for the bump-pointer heap.
+        let layout = Layout::from_size_align(HEAP_BYTES, HEAP_ALIGNMENT)
+            .expect("heap size and alignment must form a valid layout");
+        let arena = unsafe { alloc(layout) };
         if arena.is_null() {
             panic!("[MyGCHeap] Failed to allocate heap arena");
         }
 
-        // Initialize bump pointers
+        // The allocation context stores object pointers. Leave room immediately before the first
+        // object for its sync-block header, matching CoreCLR's object layout.
+        let first_object =
+            first_object_in_arena(arena).expect("heap arena address must be alignable");
         self.heap_start = arena;
-        self.next_alloc_ptr = arena;
+        self.next_alloc_ptr.store(first_object, Ordering::Release);
         self.alloc_limit = unsafe { arena.add(HEAP_BYTES) };
-        debug_assert!(self.heap_start <= self.next_alloc_ptr, "heap_start must be below alloc_limit");
+        debug_assert!(self.heap_start <= first_object);
 
-        // 2) Keep your current write-barrier initialization
-        // (dummy card table and extreme bounds) as you already had.
-        let dummy_card_table_layout = Layout::new::<u32>();
-        let dummy_card_table = unsafe { alloc(dummy_card_table_layout) as *mut u8 };
-        if dummy_card_table.is_null() {
-            panic!("[MyGCHeap] Failed to allocate dummy card table!");
-        }
+        // This collector does not use a card table, but CoreCLR requires a valid pointer when the
+        // write barrier is initialized. The heap is process-lifetime, so this allocation is too.
+        let dummy_card_table = Box::into_raw(Box::new(0_u32));
 
         let params = WriteBarrierParameters {
             operation: WriteBarrierOp::Initialize,
@@ -88,10 +98,10 @@ impl MyGCHeap {
             requires_upper_bounds_check: false,
             card_table: dummy_card_table,
             card_bundle_table: ptr::null_mut(),
-            lowest_address: !0_usize as *mut u8,
-            highest_address: 1_usize as *mut u8,
-            ephemeral_low: !0_usize as *mut u8,
-            ephemeral_high: 1_usize as *mut u8,
+            lowest_address: ptr::without_provenance_mut(usize::MAX),
+            highest_address: ptr::dangling_mut(),
+            ephemeral_low: ptr::without_provenance_mut(usize::MAX),
+            ephemeral_high: ptr::dangling_mut(),
             write_watch_table: ptr::null_mut(),
             region_to_generation_table: ptr::null_mut(),
             region_shr: 0,
@@ -106,60 +116,91 @@ impl MyGCHeap {
         0 // S_OK
     }
 
-
-    // Rust
-    // The core allocation logic: refill the thread's alloc context from our single arena.
-    // Objects always come from [heap_start .. alloc_limit), so IsHeapPointer will succeed.
-    // alloc_ptr is always the header address; we bump by header + aligned payload
+    // Refill the thread's allocation context from the single arena, then return a zeroed object.
     pub fn alloc_impl(
-        &mut self,
+        &self,
         acontext: &mut gc_alloc_context,
         size: usize,
         _flags: u32,
     ) -> *mut Object {
-        let payload = (size + (OBJ_ALIGN - 1)) & !(OBJ_ALIGN - 1);
-        let total = OBJ_HEADER_BYTES + payload;
+        let Some(total) = allocation_size(size) else {
+            return ptr::null_mut();
+        };
 
-        // Fast path in the current slice
-        let header_ptr = align_up(acontext.alloc_ptr, OBJ_HEADER_BYTES);
-        let fast_end = unsafe { header_ptr.add(total) };
-        if fast_end <= acontext.alloc_limit {
-            let obj = unsafe { header_ptr.add(OBJ_HEADER_BYTES) as *mut Object };
-            // Zero header + payload
-            unsafe { ptr::write_bytes(header_ptr, 0, total) };
-            acontext.alloc_ptr = fast_end;
+        // Fast path: allocate from the thread's current slice. CoreCLR includes the sync-block
+        // header in `size`, while `alloc_ptr` and the returned pointer both address the Object.
+        if !acontext.alloc_ptr.is_null() && !acontext.alloc_limit.is_null() {
+            if let Some(object) = object_at_or_after(acontext.alloc_ptr) {
+                if let Some(fast_end_address) = (object as usize).checked_add(total) {
+                    if fast_end_address <= acontext.alloc_limit as usize {
+                        let fast_end = unsafe { object.add(total) };
+                        let allocation_start = unsafe { object.sub(OBJECT_HEADER_BYTES) };
 
-            debug_assert_eq!((obj as usize) & (OBJ_ALIGN - 1), 0);
-            return obj;
+                        unsafe { ptr::write_bytes(allocation_start, 0, total) };
+                        acontext.alloc_ptr = fast_end;
+
+                        debug_assert_eq!((object as usize) & (OBJECT_ALIGNMENT - 1), 0);
+                        return object.cast::<Object>();
+                    }
+                }
+            }
         }
-        
-        // Asset allocation is within range
-        debug_assert!(self.next_alloc_ptr < self.alloc_limit);
 
-        // Refill from global arena
-        const REFILL_CHUNK: usize = 256 * 1024;
-        let refill_bytes = total.max(REFILL_CHUNK);
-
-        self.next_alloc_ptr = align_up(self.next_alloc_ptr, OBJ_HEADER_BYTES);
-        let new_end = unsafe { self.next_alloc_ptr.add(refill_bytes) };
-        if new_end > self.alloc_limit {
+        if self.heap_start.is_null() || self.alloc_limit.is_null() {
             return ptr::null_mut();
         }
 
-        acontext.alloc_ptr = self.next_alloc_ptr;
-        acontext.alloc_limit = new_end;
-        self.next_alloc_ptr = new_end;
-        debug_assert!(self.heap_start <= self.next_alloc_ptr, "heap_start must be below alloc_limit");
-        // Allocate in the new slice
-        let header_ptr = align_up(acontext.alloc_ptr, OBJ_HEADER_BYTES);
-        let obj = unsafe { header_ptr.add(OBJ_HEADER_BYTES) as *mut Object };
-        unsafe {
-            ptr::write_bytes(header_ptr, 0, total);
-            acontext.alloc_ptr = header_ptr.add(total);
+        // Slow path: atomically reserve another slice from the process-wide arena. Allocation
+        // contexts are thread-owned, but multiple threads can refill them concurrently.
+        loop {
+            let current = self.next_alloc_ptr.load(Ordering::Acquire);
+            if current.is_null() {
+                return ptr::null_mut();
+            }
+
+            let Some(refill_start) = object_at_or_after(current) else {
+                return ptr::null_mut();
+            };
+            let refill_start_address = refill_start as usize;
+            let heap_start_address = self.heap_start as usize;
+            let heap_limit_address = self.alloc_limit as usize;
+            let Some(allocation_start_address) =
+                refill_start_address.checked_sub(OBJECT_HEADER_BYTES)
+            else {
+                return ptr::null_mut();
+            };
+
+            if allocation_start_address < heap_start_address
+                || refill_start_address > heap_limit_address
+            {
+                return ptr::null_mut();
+            }
+
+            let remaining = heap_limit_address - refill_start_address;
+            if total > remaining {
+                return ptr::null_mut();
+            }
+
+            let refill_bytes = total.max(REFILL_CHUNK_BYTES).min(remaining);
+            let new_end = unsafe { refill_start.add(refill_bytes) };
+
+            if self
+                .next_alloc_ptr
+                .compare_exchange(current, new_end, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+
+            acontext.alloc_ptr = unsafe { refill_start.add(total) };
+            acontext.alloc_limit = new_end;
+
+            let allocation_start = unsafe { refill_start.sub(OBJECT_HEADER_BYTES) };
+            unsafe { ptr::write_bytes(allocation_start, 0, total) };
+
+            debug_assert_eq!((refill_start as usize) & (OBJECT_ALIGNMENT - 1), 0);
+            return refill_start.cast::<Object>();
         }
-        debug_assert_eq!((obj as usize) & (OBJ_ALIGN - 1), 0);
-        log!("heap allocated {:?}", obj);
-        obj
     }
 
     // Implementation of GarbageCollect, matching C++ ZeroGCHeap::GarbageCollect
@@ -177,16 +218,19 @@ extern "C" fn heap_initialize(this: *mut IGCHeapFFI) -> HRESULT {
     heap.initialize_impl()
 }
 
-#[no_mangle]
 extern "C" fn heap_alloc(
     this: *mut IGCHeapFFI,
     acontext: *mut gc_alloc_context,
     size: usize,
     flags: u32,
 ) -> *mut Object {
-    let heap = unsafe { &mut *(this as *mut MyGCHeap) };
-    let acontext_ref = unsafe { &mut *acontext };
-    heap.alloc_impl(acontext_ref, size, flags)
+    if this.is_null() || acontext.is_null() {
+        return ptr::null_mut();
+    }
+
+    let heap = unsafe { &*(this as *const MyGCHeap) };
+    let acontext = unsafe { &mut *acontext };
+    heap.alloc_impl(acontext, size, flags)
 }
 
 extern "C" fn heap_garbage_collect(
@@ -203,26 +247,28 @@ extern "C" fn get_max_generation(_this: *mut IGCHeapFFI) -> c_uint {
     1 // Match C++ implementation
 }
 
-#[no_mangle]
 extern "C" fn is_heap_pointer(
     this: *mut IGCHeapFFI,
     object: *mut c_void,
     _small_heap_only: bool,
 ) -> bool {
-    if object.is_null() && _small_heap_only {
+    if this.is_null() || object.is_null() {
         return false;
     }
-    // Cast the FFI object back to your heap type
-    let heap = unsafe { &*(this as *mut MyGCHeap) };
 
-    let ptr = object as *mut u8;
-    // Return true only if the pointer is inside the managed heap arena
-    let is_heap_pointer = unsafe { heap.heap_start <= ptr && ptr < heap.next_alloc_ptr };
-    debug_assert!(heap.heap_start < heap.next_alloc_ptr, "heap_start must be below alloc_limit");
-    log!("is_heap_pointer {:?}, start {:?}, end {:?}, {}", ptr, heap.heap_start, heap.next_alloc_ptr, is_heap_pointer);
-    is_heap_pointer || _small_heap_only
+    let heap = unsafe { &*(this as *const MyGCHeap) };
+    let allocated_end = heap.next_alloc_ptr.load(Ordering::Acquire);
+    if heap.heap_start.is_null() || allocated_end.is_null() {
+        return false;
+    }
+
+    let address = object as usize;
+    let heap_start = heap.heap_start as usize;
+    let allocated_end = allocated_end as usize;
+    debug_assert!(heap_start <= allocated_end);
+
+    (heap_start..allocated_end).contains(&address)
 }
-
 
 // --- The rest of the VTable functions are stubs, matching the C++ implementation ---
 
@@ -291,22 +337,54 @@ extern "C" fn get_memory_info(
 ) {
     // Initialize all output parameters to zero/false as per C# and C++ stubs
     unsafe {
-        if !highMemLoadThresholdBytes.is_null() { *highMemLoadThresholdBytes = 0; }
-        if !totalAvailableMemoryBytes.is_null() { *totalAvailableMemoryBytes = 0; }
-        if !lastRecordedMemLoadBytes.is_null() { *lastRecordedMemLoadBytes = 0; }
-        if !lastRecordedHeapSizeBytes.is_null() { *lastRecordedHeapSizeBytes = 0; }
-        if !lastRecordedFragmentationBytes.is_null() { *lastRecordedFragmentationBytes = 0; }
-        if !totalCommittedBytes.is_null() { *totalCommittedBytes = 0; }
-        if !promotedBytes.is_null() { *promotedBytes = 0; }
-        if !pinnedObjectCount.is_null() { *pinnedObjectCount = 0; }
-        if !finalizationPendingCount.is_null() { *finalizationPendingCount = 0; }
-        if !index.is_null() { *index = 0; }
-        if !generation.is_null() { *generation = 0; }
-        if !pauseTimePct.is_null() { *pauseTimePct = 0; }
-        if !isCompaction.is_null() { *isCompaction = false; }
-        if !isConcurrent.is_null() { *isConcurrent = false; }
-        if !genInfoRaw.is_null() { *genInfoRaw = 0; }
-        if !pauseInfoRaw.is_null() { *pauseInfoRaw = 0; }
+        if !highMemLoadThresholdBytes.is_null() {
+            *highMemLoadThresholdBytes = 0;
+        }
+        if !totalAvailableMemoryBytes.is_null() {
+            *totalAvailableMemoryBytes = 0;
+        }
+        if !lastRecordedMemLoadBytes.is_null() {
+            *lastRecordedMemLoadBytes = 0;
+        }
+        if !lastRecordedHeapSizeBytes.is_null() {
+            *lastRecordedHeapSizeBytes = 0;
+        }
+        if !lastRecordedFragmentationBytes.is_null() {
+            *lastRecordedFragmentationBytes = 0;
+        }
+        if !totalCommittedBytes.is_null() {
+            *totalCommittedBytes = 0;
+        }
+        if !promotedBytes.is_null() {
+            *promotedBytes = 0;
+        }
+        if !pinnedObjectCount.is_null() {
+            *pinnedObjectCount = 0;
+        }
+        if !finalizationPendingCount.is_null() {
+            *finalizationPendingCount = 0;
+        }
+        if !index.is_null() {
+            *index = 0;
+        }
+        if !generation.is_null() {
+            *generation = 0;
+        }
+        if !pauseTimePct.is_null() {
+            *pauseTimePct = 0;
+        }
+        if !isCompaction.is_null() {
+            *isCompaction = false;
+        }
+        if !isConcurrent.is_null() {
+            *isConcurrent = false;
+        }
+        if !genInfoRaw.is_null() {
+            *genInfoRaw = 0;
+        }
+        if !pauseInfoRaw.is_null() {
+            *pauseInfoRaw = 0;
+        }
     }
 }
 
@@ -328,14 +406,17 @@ extern "C" fn get_loh_compaction_mode(_this: *mut IGCHeapFFI) -> c_int {
 
 extern "C" fn set_loh_compaction_mode(_this: *mut IGCHeapFFI, _newLOHCompactionMode: c_int) {}
 
-extern "C" fn register_for_full_gc_notification(_this: *mut IGCHeapFFI, _gen: u32, _count: u32) -> bool {
+extern "C" fn register_for_full_gc_notification(
+    _this: *mut IGCHeapFFI,
+    _gen: u32,
+    _count: u32,
+) -> bool {
     false
 }
 
 extern "C" fn cancel_full_gc_notification(_this: *mut IGCHeapFFI) -> bool {
     false
 }
-
 
 extern "C" fn wait_for_full_gc_approach(
     _this: *mut IGCHeapFFI,
@@ -440,7 +521,8 @@ extern "C" fn fix_alloc_context(
     _acontext: *mut gc_alloc_context,
     _arg: *mut c_void,
     _heap: *mut c_void,
-) {}
+) {
+}
 
 extern "C" fn get_current_obj_size(_this: *mut IGCHeapFFI) -> usize {
     0
@@ -457,7 +539,8 @@ extern "C" fn set_suspension_pending(_this: *mut IGCHeapFFI, _fSuspensionPending
 extern "C" fn set_yield_processor_scaling_factor(
     _this: *mut IGCHeapFFI,
     _yieldProcessorScalingFactor: c_float,
-) {}
+) {
+}
 
 extern "C" fn shutdown(_this: *mut IGCHeapFFI) {}
 
@@ -486,7 +569,7 @@ extern "C" fn is_large_object(_this: *mut IGCHeapFFI, _pObj: *mut Object) -> boo
 extern "C" fn validate_object_member(_this: *mut IGCHeapFFI, _obj: *mut Object) {}
 
 extern "C" fn next_obj(_this: *mut IGCHeapFFI, _object: *mut Object) -> *mut Object {
-    null_mut()
+    ptr::null_mut()
 }
 
 extern "C" fn get_containing_object(
@@ -494,7 +577,7 @@ extern "C" fn get_containing_object(
     _pInteriorPtr: *mut c_void,
     _fCollectedGenOnly: bool,
 ) -> *mut Object {
-    null_mut()
+    ptr::null_mut()
 }
 
 extern "C" fn diag_walk_object(
@@ -502,14 +585,16 @@ extern "C" fn diag_walk_object(
     _obj: *mut Object,
     _fn: walk_fn,
     _context: *mut c_void,
-) {}
+) {
+}
 
 extern "C" fn diag_walk_object2(
     _this: *mut IGCHeapFFI,
     _obj: *mut Object,
     _fn: walk_fn2,
     _context: *mut c_void,
-) {}
+) {
+}
 
 extern "C" fn diag_walk_heap(
     _this: *mut IGCHeapFFI,
@@ -517,7 +602,8 @@ extern "C" fn diag_walk_heap(
     _context: *mut c_void,
     _gen_number: c_int,
     _walk_large_object_heap_p: bool,
-) {}
+) {
+}
 
 extern "C" fn diag_walk_survivors_with_type(
     _this: *mut IGCHeapFFI,
@@ -526,39 +612,45 @@ extern "C" fn diag_walk_survivors_with_type(
     _diag_context: *mut c_void,
     _type: walk_surv_type,
     _gen_number: c_int,
-) {}
+) {
+}
 
 extern "C" fn diag_walk_finalize_queue(
     _this: *mut IGCHeapFFI,
     _gc_context: *mut c_void,
     _fn: fq_walk_fn,
-) {}
+) {
+}
 
 extern "C" fn diag_scan_finalize_queue(
     _this: *mut IGCHeapFFI,
     _fn: fq_scan_fn,
     _context: *mut crate::interfaces::ScanContext,
-) {}
+) {
+}
 
 extern "C" fn diag_scan_handles(
     _this: *mut IGCHeapFFI,
     _fn: handle_scan_fn,
     _gen_number: c_int,
     _context: *mut crate::interfaces::ScanContext,
-) {}
+) {
+}
 
 extern "C" fn diag_scan_dependent_handles(
     _this: *mut IGCHeapFFI,
     _fn: handle_scan_fn,
     _gen_number: c_int,
     _context: *mut crate::interfaces::ScanContext,
-) {}
+) {
+}
 
 extern "C" fn diag_descr_generations(
     _this: *mut IGCHeapFFI,
     _fn: gen_walk_fn,
     _context: *mut c_void,
-) {}
+) {
+}
 
 extern "C" fn diag_trace_gc_segments(_this: *mut IGCHeapFFI) {}
 
@@ -569,7 +661,7 @@ extern "C" fn stress_heap(_this: *mut IGCHeapFFI, _acontext: *mut gc_alloc_conte
 }
 
 extern "C" fn register_frozen_segment(
-    this: *mut IGCHeapFFI,
+    _this: *mut IGCHeapFFI,
     pseginfo: *mut segment_info,
 ) -> segment_handle {
     log!("RegisterFrozenSegment");
@@ -583,12 +675,14 @@ extern "C" fn is_in_frozen_segment(_this: *mut IGCHeapFFI, _object: *mut Object)
     false
 }
 
-#[no_mangle]
-extern "C" fn control_events(_this: *mut IGCHeapFFI, _keyword: GCEventKeyword, _level: GCEventLevel) {
+extern "C" fn control_events(
+    _this: *mut IGCHeapFFI,
+    _keyword: GCEventKeyword,
+    _level: GCEventLevel,
+) {
     log!("ControlEvents");
 }
 
-#[no_mangle]
 extern "C" fn control_private_events(
     _this: *mut IGCHeapFFI,
     _keyword: GCEventKeyword,
@@ -625,7 +719,6 @@ extern "C" fn update_frozen_segment(
     _allocated: *mut u8,
     _committed: *mut u8,
 ) {
-    log!("UpdateFrozenSegment");
 }
 extern "C" fn refresh_memory_limit(_this: *mut IGCHeapFFI) -> c_int {
     log!("RefreshMemoryLimit");
@@ -660,7 +753,8 @@ extern "C" fn diag_walk_heap_with_ac_handling(
     _context: *mut c_void,
     _gen_number: c_int,
     _walk_large_object_heap_p: bool,
-) {}
+) {
+}
 
 static GCHEAP_VTABLE: IGCHeapVTable = IGCHeapVTable {
     Initialize: heap_initialize,
@@ -752,3 +846,72 @@ static GCHEAP_VTABLE: IGCHeapVTable = IGCHeapVTable {
     GetLOHThreshold: get_loh_threshold,
     DiagWalkHeapWithACHandling: diag_walk_heap_with_ac_handling,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allocation_context() -> gc_alloc_context {
+        gc_alloc_context {
+            alloc_ptr: ptr::null_mut(),
+            alloc_limit: ptr::null_mut(),
+            alloc_bytes: 0,
+            alloc_bytes_uoh: 0,
+            gc_reserved_1: ptr::null_mut(),
+            gc_reserved_2: ptr::null_mut(),
+            alloc_count: 0,
+        }
+    }
+
+    #[test]
+    fn allocation_refills_an_empty_context_and_aligns_the_object() {
+        let mut arena = vec![u64::MAX; REFILL_CHUNK_BYTES / std::mem::size_of::<u64>()];
+        let arena_start = arena.as_mut_ptr().cast::<u8>();
+        let arena_end = unsafe { arena_start.add(REFILL_CHUNK_BYTES) };
+        let mut heap = MyGCHeap::new(ptr::null_mut());
+        heap.heap_start = arena_start;
+        heap.next_alloc_ptr.store(
+            first_object_in_arena(arena_start).unwrap(),
+            Ordering::Release,
+        );
+        heap.alloc_limit = arena_end;
+        let mut context = allocation_context();
+
+        let first = heap.alloc_impl(&mut context, 24, 0);
+        let second = heap.alloc_impl(&mut context, 24, 0);
+
+        assert!(!first.is_null());
+        assert!(!second.is_null());
+        assert_eq!((first as usize) & (OBJECT_ALIGNMENT - 1), 0);
+        assert_eq!(second as usize - first as usize, 24);
+        assert!(context.alloc_ptr > second.cast::<u8>());
+        assert_eq!(context.alloc_limit, arena_end);
+    }
+
+    #[test]
+    fn allocation_rejects_sizes_that_overflow() {
+        let heap = MyGCHeap::new(ptr::null_mut());
+        let mut context = allocation_context();
+
+        assert!(heap.alloc_impl(&mut context, usize::MAX, 0).is_null());
+    }
+
+    #[test]
+    fn heap_pointer_check_rejects_addresses_outside_the_arena() {
+        let mut arena = [0_u64; 8];
+        let arena_start = arena.as_mut_ptr().cast::<u8>();
+        let mut heap = MyGCHeap::new(ptr::null_mut());
+        heap.heap_start = arena_start;
+        heap.next_alloc_ptr
+            .store(unsafe { arena_start.add(32) }, Ordering::Release);
+        heap.alloc_limit = unsafe { arena_start.add(64) };
+        let heap_ffi = &mut heap.ffi as *mut IGCHeapFFI;
+
+        let inside = unsafe { arena_start.add(8) }.cast::<c_void>();
+        let outside = unsafe { arena_start.add(48) }.cast::<c_void>();
+
+        assert!(is_heap_pointer(heap_ffi, inside, true));
+        assert!(!is_heap_pointer(heap_ffi, outside, true));
+        assert!(!is_heap_pointer(heap_ffi, ptr::null_mut(), false));
+    }
+}
