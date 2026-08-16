@@ -1,5 +1,5 @@
 # Use .NET SDK as base
-FROM mcr.microsoft.com/dotnet/nightly/sdk:10.0-preview
+FROM mcr.microsoft.com/dotnet/sdk:10.0
 
 # Install required packages
 RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
@@ -62,6 +62,6 @@ RUN /root/.dotnet/tools/dotnet-sos install
 # Create directories for logs and dumps
 RUN mkdir -p /var/log/gc /var/dumps /workspace
 
-COPY ./ ./rust_gc
+COPY . /workspace/rust_gc
 
-WORKDIR /workspace
+WORKDIR /workspace/rust_gc

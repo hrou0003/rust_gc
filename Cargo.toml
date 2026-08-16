@@ -2,9 +2,14 @@
 name = "rust_gc"
 version = "0.1.0"
 edition = "2021"
+publish = false
 
 [lib]
 crate-type = ["cdylib"]
+
+[features]
+default = []
+stress_heap = []
 
 [dependencies]
 bitflags = "2.9.1"

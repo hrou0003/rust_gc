@@ -1,11 +1,8 @@
-// lib.rs
+#![allow(non_snake_case)]
 
-#![allow(non_snake_case, unused_variables, dead_code)]
-
-// A helper for printing debug messages, like the article's `Write` method
 macro_rules! log {
     ($($arg:tt)*) => {
-        println!("[MyRustGC] {}", format!($($arg)*))
+        println!("[MyRustGC] {}", format_args!($($arg)*))
     };
 }
 
@@ -18,9 +15,8 @@ mod interfaces;
 use interfaces::*;
 
 use crate::gc_heap::MyGCHeap;
-use std::ffi::{c_char, c_uint, c_void};
+use std::ffi::c_char;
 use std::os::raw::c_int;
-use std::ptr::null_mut;
 
 // --- IGCToCLR (Interface provided by the EE to the GC) ---
 #[repr(C)]
@@ -154,14 +150,33 @@ pub struct IGCToCLRVTable {
         extern "C" fn(this: *mut IGCToCLR, args: *mut MarkCrossReferencesArgs),
 }
 
-pub enum MethodTable {}
-pub enum IGCToCLREventSink {}
-pub enum MarkCrossReferencesArgs {}
-pub enum StressLogMsg {}
+#[repr(C)]
+pub struct IGCToCLREventSink {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct MarkCrossReferencesArgs {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct StressLogMsg {
+    _private: [u8; 0],
+}
 
 impl IGCToCLR {
-    // Helper to safely call a VTable method.
-    pub unsafe fn get_boolean_config_value(&self, name: &[u8], public_name: &[u8]) -> Option<bool> {
+    /// Calls `IGCToCLR::GetBooleanConfigValue` through the runtime-provided vtable.
+    ///
+    /// # Safety
+    ///
+    /// The vtable and both byte slices must contain valid pointers. The slices must also be
+    /// null-terminated C strings.
+    pub(crate) unsafe fn get_boolean_config_value(
+        &self,
+        name: &[u8],
+        public_name: &[u8],
+    ) -> Option<bool> {
         let mut val = false;
         let success = ((*self.vtable).GetBooleanConfigValue)(
             self as *const _ as *mut _,
@@ -176,96 +191,85 @@ impl IGCToCLR {
         }
     }
 
-    pub unsafe fn stomp_write_barrier(&self, params: &WriteBarrierParameters) {
+    /// Calls `IGCToCLR::StompWriteBarrier` through the runtime-provided vtable.
+    ///
+    /// # Safety
+    ///
+    /// The runtime must have supplied a valid vtable and `params` must follow the CoreCLR ABI.
+    pub(crate) unsafe fn stomp_write_barrier(&self, params: &WriteBarrierParameters) {
         ((*self.vtable).StompWriteBarrier)(self as *const _ as *mut _, params);
     }
 }
 
-// --- The GC Entry Point: GC_Initialize ---
+// --- GC loader entry points ---
 
+const S_OK: HRESULT = 0;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as HRESULT;
+const E_POINTER: HRESULT = 0x8000_4003_u32 as HRESULT;
+
+/// Creates the GC heap and handle manager used by CoreCLR.
+///
+/// # Safety
+///
+/// CoreCLR must pass valid, non-null pointers matching the standalone GC ABI. The returned
+/// pointers remain valid for the lifetime of the process.
 #[no_mangle]
-pub extern "C" fn GC_Initialize(
+pub unsafe extern "C" fn GC_Initialize(
     clr_to_gc: *mut IGCToCLR,
     gc_heap: *mut *mut IGCHeapFFI,
     gc_handle_manager: *mut *mut IGCHandleManagerFFI,
     dac_vars: *mut GcDacVars,
 ) -> HRESULT {
-    log!("GC_Initialize called from the runtime!");
-
-    // Check if server GC is enabled, which our simple GC doesn't support.
-    unsafe {
-        let is_server_gc =
-            (*clr_to_gc).get_boolean_config_value(b"System.GC.Server\0", b"gcServer\0");
-        if is_server_gc == Some(true) {
-            log!("ERROR: This custom GC does not support Server GC mode.");
-            log!("Set environment variable DOTNET_gcServer=0");
-            return -1; // E_FAIL
-        }
+    if clr_to_gc.is_null() || gc_heap.is_null() || gc_handle_manager.is_null() || dac_vars.is_null()
+    {
+        return E_POINTER;
     }
 
-    // Create our main GC heap object. It owns the handle manager.
-    let my_gc_heap = Box::new(MyGCHeap::new(clr_to_gc));
+    log!("GC_Initialize called from the runtime");
 
-    // The runtime will own the memory from now on. We must not drop the box.
-    let heap_ptr = Box::into_raw(my_gc_heap);
+    let is_server_gc =
+        unsafe { (*clr_to_gc).get_boolean_config_value(b"System.GC.Server\0", b"gcServer\0") };
+    if is_server_gc == Some(true) {
+        log!("This custom GC does not support Server GC mode");
+        log!("Set DOTNET_gcServer=0 before starting the runtime");
+        return E_FAIL;
+    }
+
+    let heap_ptr = Box::into_raw(Box::new(MyGCHeap::new(clr_to_gc)));
+    let heap = unsafe { &mut *heap_ptr };
+    let heap_ffi = &mut heap.ffi as *mut IGCHeapFFI;
+    let handle_manager_ffi = &mut heap.handle_manager.ffi as *mut IGCHandleManagerFFI;
 
     unsafe {
-        *gc_heap = &mut (*heap_ptr).ffi;
-        *gc_handle_manager = &mut (*heap_ptr).handle_manager.ffi;
-        // Add verification logging
-        log!("GC_Initialize: Set gc_heap to {:p}", *gc_heap);
-        log!(
-            "GC_Initialize: Set gc_handle_manager to {:p}",
-            *gc_handle_manager
-        );
-
-        let dac = &mut *dac_vars;
-
-        log!("GC_Initialize: Set dac to {:?}", dac.generation_size);
-        log!("GC_Initialize: Set dac to {:?}", dac.major_version_number);
-        log!("GC_Initialize: Set dac to {:?}", dac.minor_version_number);
-        log!("GC_Initialize: Set dac to {:?}", dac.total_generation_count);
-
-        // Verify the vtable is accessible
-        let heap_vtable = (*(*gc_heap)).vtable;
-        log!("GC_Initialize: Heap vtable at {:p}", heap_vtable);
+        gc_heap.write(heap_ffi);
+        gc_handle_manager.write(handle_manager_ffi);
     }
-    log!("Finished initialization");
 
-    0 // S_OK
+    log!("GC heap initialized at {heap_ffi:p}");
+    log!("GC handle manager initialized at {handle_manager_ffi:p}");
+
+    S_OK
 }
 
+/// Reports the standalone GC interface version supported by this library.
+///
+/// # Safety
+///
+/// `version_info` must either be null or point to writable `VersionInfo` storage supplied by
+/// CoreCLR.
 #[no_mangle]
 pub unsafe extern "C" fn GC_VersionInfo(version_info: *mut VersionInfo) {
-    if version_info.is_null() {
+    let Some(version_info) = (unsafe { version_info.as_mut() }) else {
         return;
-    }
-    let clr_version = &*version_info;
-    println!(
-        "Rust GC: GC_VersionInfo called with CLR version {}.{}.{}",
-        clr_version.major_version, clr_version.minor_version, clr_version.build_version
+    };
+
+    log!(
+        "GC_VersionInfo called with CLR version {}.{}.{}",
+        version_info.major_version,
+        version_info.minor_version,
+        version_info.build_version
     );
 
-    let our_version = &mut *version_info;
-    our_version.major_version = GC_INTERFACE_MAJOR_VERSION;
-    our_version.minor_version = GC_INTERFACE_MINOR_VERSION;
-}
-
-// --- VTable Shim Functions & Static Definitions ---
-
-// Helper macro to create no-op shims for unimplemented functions.
-macro_rules! unimplemented_shim {
-    ($name:ident, $ret_type:ty, $($arg:ident: $type:ty),*) => {
-        extern "C" fn $name(this: *mut c_void, $($arg: $type),*) -> $ret_type {
-            log!("Unimplemented GC method called: {}", stringify!($name));
-            // Provide a default/zeroed return value.
-            unsafe { std::mem::zeroed() }
-        }
-    };
-    // Variant for void return type
-    ($name:ident, $($arg:ident: $type:ty),*) => {
-        extern "C" fn $name(this: *mut c_void, $($arg: $type),*) {
-            log!("Unimplemented GC method called: {}", stringify!($name));
-        }
-    };
+    version_info.major_version = GC_INTERFACE_MAJOR_VERSION;
+    version_info.minor_version = GC_INTERFACE_MINOR_VERSION;
 }

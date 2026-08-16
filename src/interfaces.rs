@@ -1,30 +1,26 @@
 //! Rust FFI bindings for the .NET Garbage Collector interface (gcinterface.h).
 //!
-//! This module provides the necessary type definitions, constants, and interface
-//! traits to allow building a custom .NET GC in Rust.
+//! This module provides the necessary type definitions, constants, and vtables
+//! for building a custom .NET GC in Rust.
 //!
-//! To use this, you would:
-//! 1. Create a Rust library (a cdylib).
-//! 2. Implement the `IGCHeap` and `IGCHandleManager` traits for your GC structs.
-//! 3. Create static VTables for your implementations.
-//! 4. Implement and export the `GC_Initialize` function, which the .NET runtime
-//!    will call to get instances of your GC.
+//! The names and layouts in this module intentionally mirror CoreCLR's C++ API. Implementations
+//! expose `#[repr(C)]` interface objects whose first field points to a static vtable.
 
-// We use the libc crate for C-compatible types.
-// The bitflags crate is excellent for C-style bitflag enums.
-// Add to your Cargo.toml:
-// [dependencies]
-// libc = "0.2"
-// bitflags = "2.5"
+#![allow(
+    dead_code,
+    non_camel_case_types,
+    non_snake_case,
+    non_upper_case_globals,
+    clippy::enum_variant_names,
+    clippy::upper_case_acronyms
+)]
 
-#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
-
+use crate::IGCToCLRVTable;
 use bitflags::bitflags;
 use std::{
     ffi::c_uint,
     os::raw::{c_char, c_float, c_int, c_void},
 };
-use crate::IGCToCLRVTable;
 
 // C++ HRESULT is a 32-bit signed integer on Windows.
 pub type HRESULT = i32;
@@ -44,7 +40,6 @@ pub struct Object {
     // Matches CoreCLR: first field is MethodTable*
     pub method_table: *mut MethodTable,
 }
-
 
 #[repr(C)]
 pub struct CrawlFrame {
@@ -300,12 +295,10 @@ pub enum GCConfigurationType {
 // The full definition is in EtwRedhawk.h, but for FFI, an integer type is often sufficient.
 pub type EtwGCRootKind = u32;
 
-// --- Bitflags ---
-
 bitflags! {
     #[repr(transparent)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct GCEventKeyword: u64 {
+    pub struct GCEventKeyword: u32 {
         const None = 0;
         const GC = 0x1;
         const GCPrivate = 0x1;
@@ -330,6 +323,8 @@ bitflags! {
             Self::GCSampledObjectAllocationLow.bits();
     }
 }
+
+const _: () = assert!(std::mem::size_of::<GCEventKeyword>() == std::mem::size_of::<c_uint>());
 
 bitflags! {
     #[repr(transparent)]
@@ -361,15 +356,13 @@ bitflags! {
     }
 }
 
-// --- Structs ---
-
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct WriteBarrierParameters {
     pub operation: WriteBarrierOp,
     pub is_runtime_suspended: bool,
     pub requires_upper_bounds_check: bool,
-    pub card_table: *mut u8,
+    pub card_table: *mut u32,
     pub card_bundle_table: *mut u32,
     pub lowest_address: *mut u8,
     pub highest_address: *mut u8,
@@ -418,10 +411,10 @@ pub struct EtwGCSettingsInfo {
 pub struct gc_alloc_context {
     pub alloc_ptr: *mut u8,
     pub alloc_limit: *mut u8,
-    pub alloc_bytes: i64,        // Number of bytes allocated on SOH
-    pub alloc_bytes_uoh: i64,    // Number of bytes allocated on UOH (large objects)
-    pub gc_reserved_1: *mut std::ffi::c_void,
-    pub gc_reserved_2: *mut std::ffi::c_void,
+    pub alloc_bytes: i64,     // Number of bytes allocated on SOH
+    pub alloc_bytes_uoh: i64, // Number of bytes allocated on UOH (large objects)
+    pub gc_reserved_1: *mut c_void,
+    pub gc_reserved_2: *mut c_void,
     pub alloc_count: i32,
 }
 
@@ -471,45 +464,21 @@ pub struct VersionInfo {
     pub major_version: u32,
     pub minor_version: u32,
     pub build_version: u32,
-    pub c: *const c_char,
+    pub name: *const c_char,
 }
 
-// --- FFI Interfaces (Traits and VTables) ---
+// --- FFI interfaces and vtables ---
 
-// The pattern for C++ interfaces is:
-// 1. A Rust `trait` that defines the high-level API.
-// 2. An `FFI` struct (e.g., `IGCHeapFFI`) which is a handle that C++ sees. Its
-//    first field must be a pointer to the VTable.
-// 3. A `VTable` struct containing function pointers for each virtual method.
-// 4. Your GC implementation will provide a static instance of this VTable.
+// Each interface object contains a vtable pointer as its first field. Concrete GC structs place
+// that interface object first so CoreCLR can call the Rust implementation through C-compatible
+// function pointers.
 
 // --- IGCHandleStore ---
 #[repr(C)]
 pub struct IGCHandleStoreFFI {
     pub vtable: *const IGCHandleStoreVTable,
 }
-pub trait IGCHandleStore {
-    fn uproot(&mut self);
-    fn contains_handle(&mut self, handle: OBJECTHANDLE) -> bool;
-    fn create_handle_of_type(&mut self, object: *mut Object, type_: HandleType) -> OBJECTHANDLE;
-    fn create_handle_of_type_with_heap_affinity(
-        &mut self,
-        object: *mut Object,
-        type_: HandleType,
-        heap_to_affinitize_to: c_int,
-    ) -> OBJECTHANDLE;
-    fn create_handle_with_extra_info(
-        &mut self,
-        object: *mut Object,
-        type_: HandleType,
-        p_extra_info: *mut c_void,
-    ) -> OBJECTHANDLE;
-    fn create_dependent_handle(
-        &mut self,
-        primary: *mut Object,
-        secondary: *mut Object,
-    ) -> OBJECTHANDLE;
-}
+
 #[repr(C)]
 pub struct IGCHandleStoreVTable {
     pub Uproot: extern "C" fn(this: *mut IGCHandleStoreFFI),
@@ -544,41 +513,6 @@ pub struct IGCHandleManagerFFI {
     pub vtable: *const IGCHandleManagerVTable,
 }
 
-pub trait IGCHandleManager {
-    fn initialize(&mut self) -> bool;
-    fn shutdown(&mut self);
-    fn get_global_handle_store(&mut self) -> *mut IGCHandleStoreFFI;
-    fn create_handle_store(&mut self) -> *mut IGCHandleStoreFFI;
-    fn destroy_handle_store(&mut self, store: *mut IGCHandleStoreFFI);
-    fn create_global_handle_of_type(
-        &mut self,
-        object: *mut Object,
-        type_: HandleType,
-    ) -> OBJECTHANDLE;
-    fn create_duplicate_handle(&mut self, handle: OBJECTHANDLE) -> OBJECTHANDLE;
-    fn destroy_handle_of_type(&mut self, handle: OBJECTHANDLE, type_: HandleType);
-    fn destroy_handle_of_unknown_type(&mut self, handle: OBJECTHANDLE);
-    fn set_extra_info_for_handle(
-        &mut self,
-        handle: OBJECTHANDLE,
-        type_: HandleType,
-        p_extra_info: *mut c_void,
-    );
-    fn get_extra_info_from_handle(&mut self, handle: OBJECTHANDLE) -> *mut c_void;
-    fn store_object_in_handle(&mut self, handle: OBJECTHANDLE, object: *mut Object);
-    fn store_object_in_handle_if_null(&mut self, handle: OBJECTHANDLE, object: *mut Object)
-        -> bool;
-    fn set_dependent_handle_secondary(&mut self, handle: OBJECTHANDLE, object: *mut Object);
-    fn get_dependent_handle_secondary(&mut self, handle: OBJECTHANDLE) -> *mut Object;
-    fn interlocked_compare_exchange_object_in_handle(
-        &mut self,
-        handle: OBJECTHANDLE,
-        object: *mut Object,
-        comparand_object: *mut Object,
-    ) -> *mut Object;
-    fn handle_fetch_type(&mut self, handle: OBJECTHANDLE) -> HandleType;
-    fn trace_ref_counted_handles(&mut self, callback: HANDLESCANPROC, param1: usize, param2: usize);
-}
 #[repr(C)]
 pub struct IGCHandleManagerVTable {
     pub Initialize: extern "C" fn(this: *mut IGCHandleManagerFFI) -> bool,
@@ -879,18 +813,16 @@ pub struct IGCHeapVTable {
     ),
 }
 
-// --- GC Loader Entrypoints ---
-
 // These are the functions your Rust dylib must export for the .NET runtime to find and initialize your GC.
 // The calling convention `LOCALGC_CALLCONV` is `__cdecl` on x86, `C` otherwise.
 #[cfg(target_arch = "x86")]
-pub type GC_VersionInfoFunction = Option<extern "cdecl" fn(version_info: *mut VersionInfo)>;
+pub type GC_VersionInfoFunction = Option<unsafe extern "cdecl" fn(version_info: *mut VersionInfo)>;
 #[cfg(not(target_arch = "x86"))]
-pub type GC_VersionInfoFunction = Option<extern "C" fn(version_info: *mut VersionInfo)>;
+pub type GC_VersionInfoFunction = Option<unsafe extern "C" fn(version_info: *mut VersionInfo)>;
 
 #[cfg(target_arch = "x86")]
 pub type GC_InitializeFunction = Option<
-    extern "cdecl" fn(
+    unsafe extern "cdecl" fn(
         clr_to_gc: *mut IGCToCLR,
         gc_heap: *mut *mut IGCHeapFFI,
         gc_handle_manager: *mut *mut IGCHandleManagerFFI,
@@ -899,7 +831,7 @@ pub type GC_InitializeFunction = Option<
 >;
 #[cfg(not(target_arch = "x86"))]
 pub type GC_InitializeFunction = Option<
-    extern "C" fn(
+    unsafe extern "C" fn(
         clr_to_gc: *mut IGCToCLR,
         gc_heap: *mut *mut IGCHeapFFI,
         gc_handle_manager: *mut *mut IGCHandleManagerFFI,
